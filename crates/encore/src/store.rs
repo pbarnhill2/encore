@@ -427,6 +427,7 @@ pub(crate) mod testutil {
             tiled_layout: None,
             group: None,
             group_index: None,
+            window_order: None,
         }
     }
 

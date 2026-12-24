@@ -83,6 +83,12 @@ pub struct WindowEntry {
     /// 0-based tab order inside [`Self::group`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_index: Option<usize>,
+    /// 0-based creation order among non-terminal windows sharing the same
+    /// recorded process and class (derived from Hyprland's `stableId`). Used
+    /// to disambiguate duplicate-title windows (such as two browser windows
+    /// open to the same Inbox tab) on restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_order: Option<u32>,
 }
 
 /// Stable, filesystem-safe key identifying a connected monitor topology
@@ -405,7 +411,12 @@ mod tests {
     fn old_layout_deserializes_unchanged() {
         let layout: Layout = serde_json::from_str(OLD_LAYOUT).unwrap();
         let w = &layout.windows[0];
-        assert!(!w.secondary && !w.disabled && w.tiled_layout.is_none());
+        assert!(
+            !w.secondary
+                && !w.disabled
+                && w.tiled_layout.is_none()
+                && w.window_order.is_none()
+        );
         assert!(
             w.launch.terminal.is_none() && w.launch.browser.is_none() && w.launch.command.is_none()
         );
@@ -423,11 +434,15 @@ mod tests {
             !plain.contains("\"terminal\"")
                 && !plain.contains("\"browser\"")
                 && !plain.contains("tiled_layout")
+                && !plain.contains("window_order")
         );
         layout.windows[0].tiled_layout = Some("dwindle".into());
+        layout.windows[0].window_order = Some(2);
         let back: Layout = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
         assert_eq!(back.windows[0].tiled_layout.as_deref(), Some("dwindle"));
+        assert_eq!(back.windows[0].window_order, Some(2));
         layout.windows[0].tiled_layout = None;
+        layout.windows[0].window_order = None;
 
         layout.windows[0].launch.terminal = Some(TerminalHint {
             kind: TerminalKind::Alacritty,

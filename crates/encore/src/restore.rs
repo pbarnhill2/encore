@@ -546,6 +546,9 @@ pub struct Pending {
     pub workspace_name: String,
     /// Where to move a stray window, as for [`workspace_selector`].
     pub selector: String,
+    /// Optional 0-based creation order among windows of the same recorded
+    /// process and class, used to disambiguate duplicate titles on restore.
+    pub window_order: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -591,90 +594,443 @@ pub fn is_transient_title(title: &str) -> bool {
         )
 }
 
+/// Normalize a window title for fuzzy matching by stripping volatile unread
+/// counts and activity markers (e.g. `"(3) Slack"`, `"• (12) Discord"`,
+/// `"Inbox (1) - Mail - Google Chrome"` → `"Inbox - Mail - Google Chrome"`),
+/// as well as leading Unicode directional marks.
+pub fn normalize_title(title: &str) -> String {
+    let mut s = title
+        .trim()
+        .trim_start_matches(['\u{200e}', '\u{200f}'])
+        .trim_start();
+
+    // Strip repeated leading activity/unread prefixes: "• ", "· ", "* ", "(12) ", "[4] ".
+    loop {
+        if let Some(rest) = s
+            .strip_prefix("• ")
+            .or_else(|| s.strip_prefix("· "))
+            .or_else(|| s.strip_prefix("* "))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = strip_leading_bracketed_count(s, '(', ')')
+            .or_else(|| strip_leading_bracketed_count(s, '[', ']'))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+
+    // Strip inline unread counts like " (1)" or " (99+)" before common title
+    // separators or at the end of the title.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(" (") {
+        let after_open = &rest[pos + 2..];
+        if let Some(close) = after_open.find(')') {
+            let inner = &after_open[..close];
+            let after_close = &after_open[close + 1..];
+            let is_count = is_unread_count(inner);
+            let at_boundary = after_close.is_empty()
+                || after_close.starts_with(" - ")
+                || after_close.starts_with(" – ")
+                || after_close.starts_with(" — ")
+                || after_close.starts_with(" | ")
+                || after_close.starts_with(" · ");
+            if is_count && at_boundary {
+                out.push_str(&rest[..pos]);
+                rest = after_close;
+                continue;
+            }
+        }
+        out.push_str(&rest[..pos + 2]);
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+fn is_unread_count(s: &str) -> bool {
+    let digits = s.strip_suffix('+').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_leading_bracketed_count(s: &str, open: char, close: char) -> Option<&str> {
+    let rest = s.strip_prefix(open)?;
+    let end = rest.find(close)?;
+    if !is_unread_count(&rest[..end]) {
+        return None;
+    }
+    let after = &rest[end + close.len_utf8()..];
+    if after.is_empty() || after.starts_with(char::is_whitespace) {
+        Some(after)
+    } else {
+        None
+    }
+}
+
+/// Stateful multi-tier matcher used by [`correspond_with_options`].
+struct CorrespondMatcher<'a> {
+    pending: &'a [Pending],
+    fresh: Vec<&'a Client>,
+    norm_pending: Vec<String>,
+    norm_fresh: Vec<String>,
+    defer_ambiguous_fallback: bool,
+    used: Vec<bool>,
+    handled: Vec<bool>,
+    dup_deferred_p: Vec<bool>,
+    dup_deferred_f: Vec<bool>,
+    out: Vec<Placement>,
+}
+
+impl<'a> CorrespondMatcher<'a> {
+    fn new(
+        pending: &'a [Pending],
+        before: &[Client],
+        now: &'a [Client],
+        defer_ambiguous_fallback: bool,
+    ) -> Self {
+        let old: HashSet<&str> = before.iter().map(|c| c.address.as_str()).collect();
+        let mut fresh_indexed: Vec<(usize, &Client)> = now
+            .iter()
+            .filter(|c| c.mapped && !c.class.is_empty() && !old.contains(c.address.as_str()))
+            .enumerate()
+            .collect();
+        // Sort by Hyprland `stableId` ascending when present so fresh windows
+        // are in deterministic creation order; preserves `now` order otherwise.
+        fresh_indexed.sort_by_key(|&(orig_idx, c)| {
+            let sid = hypr::parse_stable_id(&c.stable_id);
+            (sid.is_none(), sid, orig_idx)
+        });
+        let fresh: Vec<&Client> = fresh_indexed.into_iter().map(|(_, c)| c).collect();
+        let norm_pending = pending.iter().map(|p| normalize_title(&p.title)).collect();
+        let norm_fresh = fresh.iter().map(|c| normalize_title(&c.title)).collect();
+        let p_len = pending.len();
+        let f_len = fresh.len();
+        Self {
+            pending,
+            fresh,
+            norm_pending,
+            norm_fresh,
+            defer_ambiguous_fallback,
+            used: vec![false; p_len],
+            handled: vec![false; f_len],
+            dup_deferred_p: vec![false; p_len],
+            dup_deferred_f: vec![false; f_len],
+            out: Vec::new(),
+        }
+    }
+
+    fn emit(&mut self, pending_idx: usize, fresh_idx: usize) {
+        self.used[pending_idx] = true;
+        self.handled[fresh_idx] = true;
+        let c = self.fresh[fresh_idx];
+        let p = &self.pending[pending_idx];
+        if on_workspace(p.workspace_id, &p.workspace_name, c) {
+            self.out.push(Placement::InPlace {
+                pending: pending_idx,
+                address: c.address.clone(),
+            });
+        } else {
+            self.out.push(Placement::Move {
+                pending: pending_idx,
+                address: c.address.clone(),
+                workspace: p.selector.clone(),
+            });
+        }
+    }
+
+    fn pending_key(&self, i: usize, exact_title: bool) -> &str {
+        if exact_title {
+            self.pending[i].title.as_str()
+        } else {
+            self.norm_pending[i].as_str()
+        }
+    }
+
+    fn fresh_key(&self, k: usize, exact_title: bool) -> &str {
+        if exact_title {
+            self.fresh[k].title.as_str()
+        } else {
+            self.norm_fresh[k].as_str()
+        }
+    }
+
+    /// Tier 1 (`exact_title = true`) or Tier 2 (`exact_title = false`,
+    /// normalized title): pair duplicate-title groups that carry recorded
+    /// creation order (`window_order`) in ascending `(window_order, stableId)`
+    /// order before single-window matching so two windows sharing an identical
+    /// active tab title (e.g. two Gmail windows with different background tabs)
+    /// do not swap workspaces.
+    fn match_title_tier(&mut self, exact_title: bool) {
+        let mut dup_visited = vec![false; self.pending.len()];
+        let mut tier_deferred_p = vec![false; self.pending.len()];
+        let mut tier_deferred_f = vec![false; self.fresh.len()];
+
+        for i in 0..self.pending.len() {
+            if self.used[i]
+                || dup_visited[i]
+                || self.pending[i].class.is_empty()
+                || self.pending_key(i, exact_title).is_empty()
+            {
+                continue;
+            }
+            let key = self.pending_key(i, exact_title).to_string();
+            let class = &self.pending[i].class;
+            let mut p_group: Vec<usize> = (i..self.pending.len())
+                .filter(|&j| {
+                    !self.used[j]
+                        && !dup_visited[j]
+                        && self.pending[j].class == *class
+                        && self.pending_key(j, exact_title) == key
+                })
+                .collect();
+            for &j in &p_group {
+                dup_visited[j] = true;
+            }
+            if p_group.len() < 2
+                || !p_group
+                    .iter()
+                    .all(|&j| self.pending[j].window_order.is_some())
+            {
+                continue;
+            }
+            let f_group: Vec<usize> = (0..self.fresh.len())
+                .filter(|&k| {
+                    !self.handled[k]
+                        && same_class(
+                            &self.pending[i].class,
+                            &self.pending[i].initial_class,
+                            self.fresh[k],
+                        )
+                        && self.fresh_key(k, exact_title) == key
+                })
+                .collect();
+            if f_group.is_empty() {
+                if self.defer_ambiguous_fallback {
+                    for &j in &p_group {
+                        tier_deferred_p[j] = true;
+                    }
+                }
+                continue;
+            }
+            if !f_group
+                .iter()
+                .all(|&k| hypr::parse_stable_id(&self.fresh[k].stable_id).is_some())
+            {
+                continue;
+            }
+            p_group.sort_by_key(|&j| (self.pending[j].window_order, j));
+            if f_group.len() >= p_group.len() {
+                for (&pi, &fk) in p_group.iter().zip(f_group.iter()) {
+                    self.emit(pi, fk);
+                }
+            } else if exact_title || self.defer_ambiguous_fallback {
+                // In Tier 1, always defer partial duplicate matches so Tier 2
+                // can see the full normalized group (e.g. "Inbox (1)" + "Inbox (2)").
+                // In Tier 2 while settling, wait for remaining duplicates to load.
+                for &j in &p_group {
+                    tier_deferred_p[j] = true;
+                }
+                for &k in &f_group {
+                    tier_deferred_f[k] = true;
+                }
+            } else {
+                // Tier 2 post-settle: if enough same-class ordered fresh
+                // windows exist overall, leave the group to Tier 3's ordered
+                // fallback instead of greedily zipping a partial subset.
+                let ordered_class_fresh = (0..self.fresh.len())
+                    .filter(|&k| {
+                        !self.handled[k]
+                            && same_class(
+                                &self.pending[i].class,
+                                &self.pending[i].initial_class,
+                                self.fresh[k],
+                            )
+                            && hypr::parse_stable_id(&self.fresh[k].stable_id).is_some()
+                    })
+                    .count();
+                if ordered_class_fresh >= p_group.len() {
+                    for &j in &p_group {
+                        tier_deferred_p[j] = true;
+                    }
+                    for &k in &f_group {
+                        tier_deferred_f[k] = true;
+                    }
+                } else {
+                    for (&pi, &fk) in p_group.iter().zip(f_group.iter()) {
+                        self.emit(pi, fk);
+                    }
+                }
+            }
+        }
+
+        // Standard exact/normalized matching (in-place first, then stray) for
+        // unique-title entries and unordered duplicates.
+        for in_place in [true, false] {
+            for k in 0..self.fresh.len() {
+                if self.handled[k]
+                    || tier_deferred_f[k]
+                    || self.fresh_key(k, exact_title).is_empty()
+                {
+                    continue;
+                }
+                let c = self.fresh[k];
+                let key = self.fresh_key(k, exact_title);
+                let found = (0..self.pending.len()).find(|&i| {
+                    !self.used[i]
+                        && !tier_deferred_p[i]
+                        && same_class(&self.pending[i].class, &self.pending[i].initial_class, c)
+                        && (!in_place
+                            || on_workspace(
+                                self.pending[i].workspace_id,
+                                &self.pending[i].workspace_name,
+                                c,
+                            ))
+                        && self.pending_key(i, exact_title) == key
+                });
+                if let Some(i) = found {
+                    self.emit(i, k);
+                }
+            }
+        }
+
+        if !exact_title && self.defer_ambiguous_fallback {
+            self.dup_deferred_p = tier_deferred_p;
+            self.dup_deferred_f = tier_deferred_f;
+        }
+    }
+
+    /// Tier 3 (post-settle): when titles no longer match at all, pair remaining
+    /// same-class ordered entries by `(window_order, stableId)` before
+    /// unordered class-only fallback.
+    fn match_ordered_class_fallback(&mut self) {
+        if self.defer_ambiguous_fallback {
+            return;
+        }
+        let mut cls_visited = vec![false; self.pending.len()];
+        for i in 0..self.pending.len() {
+            if self.used[i] || cls_visited[i] || self.pending[i].class.is_empty() {
+                continue;
+            }
+            let class = &self.pending[i].class;
+            let mut p_group: Vec<usize> = (i..self.pending.len())
+                .filter(|&j| !self.used[j] && !cls_visited[j] && self.pending[j].class == *class)
+                .collect();
+            for &j in &p_group {
+                cls_visited[j] = true;
+            }
+            if p_group.len() < 2
+                || !p_group
+                    .iter()
+                    .all(|&j| self.pending[j].window_order.is_some())
+            {
+                continue;
+            }
+            let f_group: Vec<usize> = (0..self.fresh.len())
+                .filter(|&k| {
+                    !self.handled[k]
+                        && same_class(
+                            &self.pending[i].class,
+                            &self.pending[i].initial_class,
+                            self.fresh[k],
+                        )
+                })
+                .collect();
+            if f_group.len() >= 2
+                && f_group
+                    .iter()
+                    .all(|&k| hypr::parse_stable_id(&self.fresh[k].stable_id).is_some())
+            {
+                p_group.sort_by_key(|&j| (self.pending[j].window_order, j));
+                for (&pi, &fk) in p_group.iter().zip(f_group.iter()) {
+                    self.emit(pi, fk);
+                }
+            }
+        }
+    }
+
+    /// Tier 4: unordered class-only fallback (in-place first, then stray).
+    fn match_class_fallback(&mut self) {
+        for in_place in [true, false] {
+            for k in 0..self.fresh.len() {
+                if self.handled[k] || self.dup_deferred_f[k] {
+                    continue;
+                }
+                let c = self.fresh[k];
+                if self.defer_ambiguous_fallback {
+                    let mut distinct_titles: HashSet<&str> = HashSet::new();
+                    let mut ordered_titled = 0usize;
+                    for (i, p) in self.pending.iter().enumerate() {
+                        if !self.used[i]
+                            && same_class(&p.class, &p.initial_class, c)
+                            && !p.title.is_empty()
+                        {
+                            distinct_titles.insert(p.title.as_str());
+                            if p.window_order.is_some() {
+                                ordered_titled += 1;
+                            }
+                        }
+                    }
+                    let has_stable_id = hypr::parse_stable_id(&c.stable_id).is_some();
+                    // Defer stray windows whenever 2+ ambiguous entries remain.
+                    // For in-place windows, defer while the title is transient
+                    // or when 2+ creation-ordered entries remain (so Tier 3 can
+                    // pair them in creation order after settle instead of
+                    // swapping on WS 1), while still letting settled terminals
+                    // (`window_order == None`) resolve immediately.
+                    let should_defer = if !in_place {
+                        distinct_titles.len() >= 2 || ordered_titled >= 2
+                    } else {
+                        (is_transient_title(&c.title)
+                            && (distinct_titles.len() >= 2 || ordered_titled >= 2))
+                            || (ordered_titled >= 2 && has_stable_id)
+                    };
+                    if should_defer {
+                        continue;
+                    }
+                }
+                let found = (0..self.pending.len()).find(|&i| {
+                    !self.used[i]
+                        && !self.dup_deferred_p[i]
+                        && same_class(&self.pending[i].class, &self.pending[i].initial_class, c)
+                        && (!in_place
+                            || on_workspace(
+                                self.pending[i].workspace_id,
+                                &self.pending[i].workspace_name,
+                                c,
+                            ))
+                });
+                if let Some(i) = found {
+                    self.emit(i, k);
+                }
+            }
+        }
+    }
+}
+
 /// Pair windows that appeared since `before` with pending entries.
 pub fn correspond(pending: &[Pending], before: &[Client], now: &[Client]) -> Vec<Placement> {
     correspond_with_options(pending, before, now, false)
 }
 
-/// Like [`correspond`], optionally deferring the class-only fallback pass for
-/// ambiguous multi-window classes (such as 2+ reopened Chrome windows with
-/// distinct saved titles) while a window still shows a transient/unmatched
-/// title during startup.
+/// Like [`correspond`], optionally deferring ambiguous fallback passes (such as
+/// 2+ reopened Chrome windows with distinct or duplicate saved titles) while
+/// windows are still loading their titles during startup.
 pub fn correspond_with_options(
     pending: &[Pending],
     before: &[Client],
     now: &[Client],
     defer_ambiguous_fallback: bool,
 ) -> Vec<Placement> {
-    let old: HashSet<&str> = before.iter().map(|c| c.address.as_str()).collect();
-    let fresh: Vec<&Client> = now
-        .iter()
-        .filter(|c| c.mapped && !c.class.is_empty() && !old.contains(c.address.as_str()))
-        .collect();
-    let mut used = vec![false; pending.len()];
-    let mut handled = vec![false; fresh.len()];
-    let mut out = Vec::new();
-
-    let pick_pass = |used: &[bool], c: &Client, in_place: bool, exact_title: bool| -> Option<usize> {
-        (0..pending.len()).find(|&i| {
-            !used[i]
-                && same_class(&pending[i].class, &pending[i].initial_class, c)
-                && (!in_place || on_workspace(pending[i].workspace_id, &pending[i].workspace_name, c))
-                && (!exact_title || (!pending[i].title.is_empty() && pending[i].title == c.title))
-        })
-    };
-
-    // Match exact class+title across all fresh windows (in-place first, then
-    // stray) before falling back to class-only matching. Otherwise a window
-    // that landed on another entry's workspace (e.g. a multi-window browser
-    // whose first restored window consumed the leader's one-shot workspace
-    // rule) would steal that workspace's entry instead of moving to its own.
-    for (in_place, exact_title) in [(true, true), (false, true), (true, false), (false, false)] {
-        for (k, c) in fresh.iter().enumerate() {
-            if handled[k] {
-                continue;
-            }
-            if !exact_title && defer_ambiguous_fallback && (!in_place || is_transient_title(&c.title))
-            {
-                // Count remaining unmatched pending entries for this class that
-                // carry distinct non-empty saved titles. For stray windows,
-                // wait for tabs to finish loading before falling back to
-                // arbitrary order. For in-place windows, only defer while the
-                // title is still transient so settled non-browser windows (such
-                // as relaunched terminals) do not stall for the settle window.
-                let matching_titles: HashSet<&str> = pending
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, p)| {
-                        !used[*i]
-                            && same_class(&p.class, &p.initial_class, c)
-                            && !p.title.is_empty()
-                    })
-                    .map(|(_, p)| p.title.as_str())
-                    .collect();
-                if matching_titles.len() >= 2 {
-                    continue;
-                }
-            }
-            if let Some(i) = pick_pass(&used, c, in_place, exact_title) {
-                used[i] = true;
-                handled[k] = true;
-                if in_place || on_workspace(pending[i].workspace_id, &pending[i].workspace_name, c) {
-                    out.push(Placement::InPlace {
-                        pending: i,
-                        address: c.address.clone(),
-                    });
-                } else {
-                    out.push(Placement::Move {
-                        pending: i,
-                        address: c.address.clone(),
-                        workspace: pending[i].selector.clone(),
-                    });
-                }
-            }
-        }
-    }
-    out
+    let mut matcher = CorrespondMatcher::new(pending, before, now, defer_ambiguous_fallback);
+    matcher.match_title_tier(true);
+    matcher.match_title_tier(false);
+    matcher.match_ordered_class_fallback();
+    matcher.match_class_fallback();
+    matcher.out
 }
 
 /// For the `k`-th launch of `order`, the earlier entry (an index into
@@ -2292,6 +2648,7 @@ fn fix_placement(
                 workspace_id: w.workspace_id,
                 workspace_name: w.workspace_name.clone(),
                 selector,
+                window_order: w.window_order,
             });
         }
     }
@@ -3060,6 +3417,7 @@ mod tests {
             tiled_layout: None,
             group: None,
             group_index: None,
+            window_order: None,
         }
     }
 
@@ -3106,6 +3464,7 @@ mod tests {
                 workspace_id: 2,
                 workspace_name: "2".into(),
                 selector: "2".into(),
+                window_order: None,
             },
             Pending {
                 entry: 1,
@@ -3116,6 +3475,7 @@ mod tests {
                 workspace_id: 3,
                 workspace_name: "3".into(),
                 selector: "3".into(),
+                window_order: None,
             },
         ];
         // Fresh window 0 has a changed title ("NewTab"); fresh window 1 matches
@@ -3937,6 +4297,7 @@ mod tests {
             workspace_id: ws,
             workspace_name: ws_name.into(),
             selector: workspace_selector(&e).unwrap(),
+            window_order: None,
         }
     }
 
@@ -4330,6 +4691,227 @@ mod tests {
         let all_got = arrange_entries(&layout, &[], &[]);
         let all_ws: Vec<i32> = all_got.iter().map(|w| w.workspace_id).collect();
         assert_eq!(all_ws, vec![5, 2, 1]);
+    }
+
+    #[test]
+    fn normalize_title_strips_unread_counts_and_markers() {
+        assert_eq!(
+            normalize_title("Inbox (1) - user@example.com - Mail - Google Chrome"),
+            "Inbox - user@example.com - Mail - Google Chrome"
+        );
+        assert_eq!(
+            normalize_title("Inbox (24) - user@example.com - Mail - Google Chrome"),
+            "Inbox - user@example.com - Mail - Google Chrome"
+        );
+        assert_eq!(
+            normalize_title("Inbox - user@example.com - Mail - Google Chrome"),
+            "Inbox - user@example.com - Mail - Google Chrome"
+        );
+        assert_eq!(normalize_title("(3) YouTube - Google Chrome"), "YouTube - Google Chrome");
+        assert_eq!(
+            normalize_title("• (99+) Discord | #dev - Google Chrome"),
+            "Discord | #dev - Google Chrome"
+        );
+        assert_eq!(normalize_title("[2] Hacker News"), "Hacker News");
+        assert_eq!(normalize_title("\u{200e}Google Gemini - Google Chrome"), "Google Gemini - Google Chrome");
+    }
+
+    #[test]
+    fn correspond_disambiguates_duplicate_titles_by_creation_order() {
+        // Two Chrome windows both have the exact same active tab title ("Inbox (1)")
+        // but different background tabs: earlier window (order=1) belonged on WS 2,
+        // later window (order=6) belonged on WS 1.
+        let mut p_ws1 = pend("google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        p_ws1.window_order = Some(6);
+        let mut p_ws2 = pend("google-chrome", "Inbox (1) - Mail - Google Chrome", 2, "2");
+        p_ws2.window_order = Some(1);
+        let p = [p_ws1, p_ws2];
+
+        let mut c_early = client("0x1", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        c_early.stable_id = "18000030".into();
+        let mut c_late = client("0x2", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        c_late.stable_id = "18000035".into();
+
+        // When only the earlier window has appeared on WS 1, defer instead of
+        // letting it steal WS 1 before the second window maps.
+        assert!(correspond_with_options(&p, &[], &[c_early.clone()], true).is_empty());
+
+        // Once both appear (even passed in reverse slice order), creation order
+        // pairs 18000030 -> WS 2 (order=1) and 18000035 -> WS 1 (order=6).
+        assert_eq!(
+            correspond_with_options(&p, &[], &[c_late, c_early], true),
+            vec![
+                Placement::Move {
+                    pending: 1,
+                    address: "0x1".into(),
+                    workspace: "2".into(),
+                },
+                Placement::InPlace {
+                    pending: 0,
+                    address: "0x2".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn correspond_handles_unread_count_drift_with_duplicate_windows() {
+        // Both windows saved as "Inbox (1)", then one receives an email during
+        // reboot and reopens as "Inbox (2)".
+        let mut p_ws1 = pend("google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        p_ws1.window_order = Some(6);
+        let mut p_ws2 = pend("google-chrome", "Inbox (1) - Mail - Google Chrome", 2, "2");
+        p_ws2.window_order = Some(1);
+        let p = [p_ws1, p_ws2];
+
+        let mut c_early = client("0x1", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        c_early.stable_id = "18000030".into();
+        let mut c_late = client("0x2", "google-chrome", "Inbox (2) - Mail - Google Chrome", 1, "1");
+        c_late.stable_id = "18000035".into();
+
+        // Tier 1 defers because only 1 exact "Inbox (1)" exists; Tier 2
+        // normalized title catches both immediately and pairs by creation order.
+        let expected = vec![
+            Placement::Move {
+                pending: 1,
+                address: "0x1".into(),
+                workspace: "2".into(),
+            },
+            Placement::InPlace {
+                pending: 0,
+                address: "0x2".into(),
+            },
+        ];
+        assert_eq!(correspond_with_options(&p, &[], &[c_early, c_late], true), expected);
+
+        // Flipped drift: the *earlier* window drifted to "Inbox (2)" while the
+        // *later* window stayed "Inbox (1)". Must pair in creation order under
+        // both `defer = true` and `defer = false` (never letting Tier 1 zip
+        // `c_late` onto `p_ws2` before Tier 2 runs).
+        let mut c_early_drifted =
+            client("0x1", "google-chrome", "Inbox (2) - Mail - Google Chrome", 1, "1");
+        c_early_drifted.stable_id = "18000030".into();
+        let mut c_late_same =
+            client("0x2", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        c_late_same.stable_id = "18000035".into();
+        assert_eq!(
+            correspond_with_options(
+                &p,
+                &[],
+                &[c_early_drifted.clone(), c_late_same.clone()],
+                true
+            ),
+            expected
+        );
+        assert_eq!(
+            correspond_with_options(&p, &[], &[c_early_drifted, c_late_same], false),
+            expected
+        );
+
+        // Complete title change on `c_early` while `c_late` kept "Inbox (1)":
+        // post-settle Tier 3 must still pair both in creation order rather than
+        // letting Tier 2 zip `c_late` onto `p_ws2`.
+        let mut c_early_redirect =
+            client("0x1", "google-chrome", "Sign In - Google Chrome", 1, "1");
+        c_early_redirect.stable_id = "18000030".into();
+        let mut c_late_kept =
+            client("0x2", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        c_late_kept.stable_id = "18000035".into();
+        assert_eq!(
+            correspond_with_options(&p, &[], &[c_early_redirect, c_late_kept], false),
+            expected
+        );
+    }
+
+    #[test]
+    fn correspond_falls_back_to_creation_order_when_all_titles_changed() {
+        let mut p_ws1 = pend("google-chrome", "App A - Google Chrome", 1, "1");
+        p_ws1.window_order = Some(5);
+        let mut p_ws2 = pend("google-chrome", "App B - Google Chrome", 2, "2");
+        p_ws2.window_order = Some(2);
+        let p = [p_ws1, p_ws2];
+
+        let mut c_early = client("0x1", "google-chrome", "Sign In - Google Chrome", 1, "1");
+        c_early.stable_id = "18000030".into();
+        let mut c_late = client("0x2", "google-chrome", "Sign In - Google Chrome", 1, "1");
+        c_late.stable_id = "18000035".into();
+
+        // While settling (`defer = true`), do not let Tier 4 prematurely swap
+        // `c_early` onto WS 1 before Tier 3 can run.
+        assert!(
+            correspond_with_options(&p, &[], &[c_late.clone(), c_early.clone()], true).is_empty()
+        );
+
+        // Post-settle (`defer = false`), creation order still maps early -> WS 2
+        // and late -> WS 1 even though both titles changed completely.
+        assert_eq!(
+            correspond_with_options(&p, &[], &[c_late, c_early], false),
+            vec![
+                Placement::Move {
+                    pending: 1,
+                    address: "0x1".into(),
+                    workspace: "2".into(),
+                },
+                Placement::InPlace {
+                    pending: 0,
+                    address: "0x2".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn correspond_mixed_unique_and_duplicate_titles_and_legacy_hyprland() {
+        // Unique title ("Docs") resolves immediately while duplicate ("Inbox")
+        // waits for its sibling.
+        let mut p_docs = pend("google-chrome", "Docs - Google Chrome", 4, "4");
+        p_docs.window_order = Some(0);
+        let mut p_inbox1 = pend("google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        p_inbox1.window_order = Some(2);
+        let mut p_inbox2 = pend("google-chrome", "Inbox (1) - Mail - Google Chrome", 2, "2");
+        p_inbox2.window_order = Some(1);
+        let p = [p_docs, p_inbox1, p_inbox2];
+
+        let mut c_docs = client("0x1", "google-chrome", "Docs - Google Chrome", 1, "1");
+        c_docs.stable_id = "1800002f".into();
+        let mut c_inbox = client("0x2", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        c_inbox.stable_id = "18000030".into();
+
+        assert_eq!(
+            correspond_with_options(&p, &[], &[c_docs, c_inbox], true),
+            vec![Placement::Move {
+                pending: 0,
+                address: "0x1".into(),
+                workspace: "4".into(),
+            }]
+        );
+
+        // Hyprland < 0.57 omits `stableId` (empty string): gracefully falls back
+        // to normal title matching without stalling or panicking.
+        let c_legacy = client("0x9", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        assert_eq!(
+            correspond_with_options(&p[1..], &[], &[c_legacy], true),
+            vec![Placement::InPlace {
+                pending: 0,
+                address: "0x9".into(),
+            }]
+        );
+
+        // Order-independent check when a `window_order: None` entry sits before
+        // or between ordered entries sharing the same class+title.
+        let p_none = pend("google-chrome", "Inbox (1) - Mail - Google Chrome", 3, "3");
+        let p_none_first = [p_none.clone(), p[1].clone(), p[2].clone()];
+        let p_none_mid = [p[1].clone(), p_none, p[2].clone()];
+        let mut c_one = client("0xa", "google-chrome", "Inbox (1) - Mail - Google Chrome", 1, "1");
+        c_one.stable_id = "18000040".into();
+        assert_eq!(
+            correspond_with_options(&p_none_first, &[], &[c_one.clone()], true).len(),
+            1
+        );
+        assert_eq!(
+            correspond_with_options(&p_none_mid, &[], &[c_one], true).len(),
+            1
+        );
     }
 
     #[test]

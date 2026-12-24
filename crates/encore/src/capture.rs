@@ -461,6 +461,33 @@ pub fn assign_groups(addresses: &[String], grouped: &[Vec<String>], windows: &mu
     }
 }
 
+/// Assign 0-based creation order (`window_order`) among non-terminal windows
+/// sharing the same recorded process (`pid > 0`) and class, ordered by
+/// Hyprland's monotonic `stableId`. Only groups with ≥2 windows are tagged.
+pub fn assign_window_order(stable_ids: &[String], windows: &mut [WindowEntry]) {
+    let mut groups: HashMap<(i32, String), Vec<(u64, usize)>> = HashMap::new();
+    for (idx, (sid, w)) in stable_ids.iter().zip(windows.iter()).enumerate() {
+        if w.pid <= 0 || w.class.is_empty() || w.launch.terminal.is_some() {
+            continue;
+        }
+        if let Some(parsed) = hypr::parse_stable_id(sid) {
+            groups
+                .entry((w.pid, w.class.clone()))
+                .or_default()
+                .push((parsed, idx));
+        }
+    }
+    for mut members in groups.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_by_key(|&(sid, idx)| (sid, idx));
+        for (rank, (_, idx)) in members.into_iter().enumerate() {
+            windows[idx].window_order = Some(rank as u32);
+        }
+    }
+}
+
 /// Whether a window is captured at all.
 pub fn should_capture(c: &hypr::Client, cfg: &Config) -> bool {
     c.mapped
@@ -536,6 +563,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
     let mut windows = Vec::new();
     let mut captured_addrs: Vec<String> = Vec::new();
     let mut captured_groups: Vec<Vec<String>> = Vec::new();
+    let mut captured_stable_ids: Vec<String> = Vec::new();
     for c in clients {
         if !should_capture(&c, cfg) {
             continue;
@@ -644,6 +672,7 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             .map(|(_, l)| l.clone());
         captured_addrs.push(c.address);
         captured_groups.push(c.grouped);
+        captured_stable_ids.push(c.stable_id);
         windows.push(WindowEntry {
             class: c.class,
             initial_class: c.initial_class,
@@ -663,9 +692,11 @@ pub fn snapshot_with(name: &str, cfg: &Config) -> Result<Layout> {
             tiled_layout,
             group: None,
             group_index: None,
+            window_order: None,
         });
     }
     assign_groups(&captured_addrs, &captured_groups, &mut windows);
+    assign_window_order(&captured_stable_ids, &mut windows);
     mark_secondary(&mut windows);
     enrich_gecko_multi_profiles(&mut windows, &gecko_profiles);
     enrich_editor_projects(&mut windows);
@@ -1262,6 +1293,58 @@ mod tests {
         assert_eq!(ws[1].group, None);
         assert_eq!(ws[2].group, Some(1));
         assert_eq!(ws[2].group_index, Some(0));
+    }
+
+    #[test]
+    fn window_order_ranks_same_process_non_terminal_windows() {
+        let mut ws = vec![
+            WindowEntry { class: "google-chrome".into(), pid: 100, ..Default::default() },
+            WindowEntry { class: "google-chrome".into(), pid: 100, ..Default::default() },
+            WindowEntry { class: "google-chrome".into(), pid: 100, ..Default::default() },
+            WindowEntry { class: "firefox".into(), pid: 200, ..Default::default() },
+            WindowEntry {
+                class: "foot".into(),
+                pid: 300,
+                launch: Launch {
+                    terminal: Some(TerminalHint {
+                        kind: TerminalKind::Foot,
+                        shell_cwd: None,
+                        shell: None,
+                        foreground: None,
+                        relaunch_foreground: false,
+                        multiplexer: None,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            WindowEntry {
+                class: "foot".into(),
+                pid: 300,
+                launch: Launch {
+                    terminal: Some(TerminalHint {
+                        kind: TerminalKind::Foot,
+                        shell_cwd: None,
+                        shell: None,
+                        foreground: None,
+                        relaunch_foreground: false,
+                        multiplexer: None,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        // Deliberately unsorted and crossing a hex digit boundary ("9" < "a" < "10").
+        let sids = v(&["10", "9", "a", "11", "12", "13"]);
+        assign_window_order(&sids, &mut ws);
+        assert_eq!(ws[0].window_order, Some(2));
+        assert_eq!(ws[1].window_order, Some(0));
+        assert_eq!(ws[2].window_order, Some(1));
+        // Single-window process and terminals are not tagged.
+        assert_eq!(ws[3].window_order, None);
+        assert_eq!(ws[4].window_order, None);
+        assert_eq!(ws[5].window_order, None);
     }
 
     #[test]

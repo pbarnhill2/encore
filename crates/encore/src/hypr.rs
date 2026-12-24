@@ -586,6 +586,23 @@ pub struct Client {
     /// Addresses of the windows in this window's group; empty if ungrouped.
     #[serde(default)]
     pub grouped: Vec<String>,
+    /// Hyprland 0.57+ monotonic window creation identifier (hex string, e.g.
+    /// `"18000031"`). Empty on older Hyprland versions.
+    #[serde(default)]
+    pub stable_id: String,
+}
+
+/// Parse Hyprland's `stableId` field (a monotonic hex string, e.g. `"18000031"`).
+pub fn parse_stable_id(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u64::from_str_radix(hex, 16).ok()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1287,5 +1304,41 @@ mod tests {
         assert!(floating.contains("hl.dsp.window.move({ x = 120, y = 80"));
         assert!(floating.contains("hl.dsp.window.pin({ action = \"enable\""));
         assert!(floating.contains("hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"set\""));
+    }
+
+    #[test]
+    fn parse_stable_id_and_client_deserialization() {
+        assert_eq!(parse_stable_id("18000031"), Some(0x1800_0031));
+        assert_eq!(parse_stable_id("0x18000031"), Some(0x1800_0031));
+        assert_eq!(parse_stable_id("0X1a"), Some(0x1a));
+        assert_eq!(parse_stable_id("  a "), Some(0xa));
+        assert_eq!(parse_stable_id(""), None);
+        assert_eq!(parse_stable_id("xyz"), None);
+        assert!(parse_stable_id("9").unwrap() < parse_stable_id("a").unwrap());
+        assert!(parse_stable_id("a").unwrap() < parse_stable_id("10").unwrap());
+
+        let with_sid = r#"{
+            "address": "0x1",
+            "at": [0, 0],
+            "size": [100, 100],
+            "workspace": { "id": 1, "name": "1" },
+            "monitor": 0,
+            "pid": 42,
+            "stableId": "18000031"
+        }"#;
+        let c: Client = serde_json::from_str(with_sid).unwrap();
+        assert_eq!(c.stable_id, "18000031");
+
+        // Older Hyprland (< 0.57) omits `stableId`.
+        let without_sid = r#"{
+            "address": "0x1",
+            "at": [0, 0],
+            "size": [100, 100],
+            "workspace": { "id": 1, "name": "1" },
+            "monitor": 0,
+            "pid": 42
+        }"#;
+        let c_old: Client = serde_json::from_str(without_sid).unwrap();
+        assert_eq!(c_old.stable_id, "");
     }
 }
